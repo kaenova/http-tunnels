@@ -7,11 +7,33 @@ on:
 
 jobs:
   build:
-    name: Build and Release
+    name: Build (${{ matrix.os }}-${{ matrix.arch }})
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    steps: 
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: amd64
+            ext: ""
+          - os: darwin
+            arch: arm64
+            ext: ""
+          - os: linux
+            arch: amd64
+            ext: ""
+          - os: linux
+            arch: arm64
+            ext: ""
+          - os: windows
+            arch: amd64
+            ext: .exe
+          - os: windows
+            arch: arm64
+            ext: .exe
+    steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -20,47 +42,48 @@ jobs:
         with:
           go-version-file: go.mod
 
-      - name: Create dist directory
-        run: mkdir -p dist
+      - name: Build binary
+        run: |
+          mkdir -p dist
+          GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} \
+            go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" \
+            -o dist/http-tunnels-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }} .
 
-      - name: Build Darwin AMD64
-        run: GOOS=darwin GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-darwin-amd64 .
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: http-tunnels-${{ matrix.os }}-${{ matrix.arch }}
+          path: dist/*
+          if-no-files-found: error
 
-      - name: Build Darwin ARM64
-        run: GOOS=darwin GOARCH=arm64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-darwin-arm64 .
-
-      - name: Build Linux AMD64
-        run: GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-linux-amd64 .
-
-      - name: Build Linux ARM64
-        run: GOOS=linux GOARCH=arm64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-linux-arm64 .
-
-      - name: Build Windows AMD64
-        run: GOOS=windows GOARCH=amd64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-windows-amd64.exe .
-
-      - name: Build Windows ARM64
-        run: GOOS=windows GOARCH=arm64 go build -ldflags "-s -w -X main.version=${{ github.ref_name }}" -o dist/http-tunnels-windows-arm64.exe .
+  release:
+    name: Create Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
 
       - name: Compress binaries
         run: |
-          tar -czvf dist/http-tunnels-darwin-amd64.tar.gz -C dist http-tunnels-darwin-amd64
-          tar -czvf dist/http-tunnels-darwin-arm64.tar.gz -C dist http-tunnels-darwin-arm64
-          tar -czvf dist/http-tunnels-linux-amd64.tar.gz -C dist http-tunnels-linux-amd64
-          tar -czvf dist/http-tunnels-linux-arm64.tar.gz -C dist http-tunnels-linux-arm64
-          zip -j dist/http-tunnels-windows-amd64.zip dist/http-tunnels-windows-amd64.exe
-          zip -j dist/http-tunnels-windows-arm64.zip dist/http-tunnels-windows-arm64.exe
+          mkdir -p release
+          tar -czvf release/http-tunnels-darwin-amd64.tar.gz -C dist http-tunnels-darwin-amd64
+          tar -czvf release/http-tunnels-darwin-arm64.tar.gz -C dist http-tunnels-darwin-arm64
+          tar -czvf release/http-tunnels-linux-amd64.tar.gz -C dist http-tunnels-linux-amd64
+          tar -czvf release/http-tunnels-linux-arm64.tar.gz -C dist http-tunnels-linux-arm64
+          zip -j release/http-tunnels-windows-amd64.zip dist/http-tunnels-windows-amd64.exe
+          zip -j release/http-tunnels-windows-arm64.zip dist/http-tunnels-windows-arm64.exe
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
         with:
           name: ${{ github.ref_name }}
-          tag_name:  ${{ github.ref_name }}
-          files: |
-            dist/http-tunnels-darwin-amd64.tar.gz
-            dist/http-tunnels-darwin-arm64.tar.gz
-            dist/http-tunnels-linux-amd64.tar.gz
-            dist/http-tunnels-linux-arm64.tar.gz
-            dist/http-tunnels-windows-amd64.zip
-            dist/http-tunnels-windows-arm64.zip
+          tag_name: ${{ github.ref_name }}
+          files: release/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
