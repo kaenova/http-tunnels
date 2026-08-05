@@ -302,11 +302,16 @@ func (a *App) handleRequestEnd(frame *protocol.Frame) {
 }
 
 func (a *App) handleRequestCancel(frame *protocol.Frame) {
-	if request := a.getRequest(frame.GetRequestId()); request != nil {
-		request.cancel()
-		request.closeBody(context.Canceled)
-		a.deleteRequest(frame.GetRequestId())
+	request := a.getRequest(frame.GetRequestId())
+	if request == nil {
+		return
 	}
+	request.cancel()
+	request.closeBody(context.Canceled)
+	a.deleteRequest(frame.GetRequestId())
+	// Purge any response frames already queued for this cancelled request so
+	// they do not continue to consume scheduler bandwidth.
+	a.outbound.Drop(frame.GetRequestId())
 }
 
 func (a *App) handleWebSocketFrame(frame *protocol.Frame) {

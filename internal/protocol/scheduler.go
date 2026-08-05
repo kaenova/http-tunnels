@@ -16,6 +16,7 @@ type FrameScheduler struct {
 	perRequestLimit int
 	control         []*Frame
 	queues          map[string][]*Frame
+	dropped         map[string]struct{}
 	order           []string
 	nextIndex       int
 }
@@ -27,6 +28,7 @@ func NewFrameScheduler(perRequestLimit int) *FrameScheduler {
 	s := &FrameScheduler{
 		perRequestLimit: perRequestLimit,
 		queues:          make(map[string][]*Frame),
+		dropped:         make(map[string]struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
 	return s
@@ -41,6 +43,7 @@ func (s *FrameScheduler) Close() {
 	s.closed = true
 	s.control = nil
 	s.queues = nil
+	s.dropped = nil
 	s.order = nil
 	s.cond.Broadcast()
 }
@@ -74,6 +77,12 @@ func (s *FrameScheduler) Enqueue(frame *Frame) error {
 		if s.closed {
 			return ErrSchedulerClosed
 		}
+		// Silently drop frames for requests that have been cancelled/dropped.
+		// This prevents a cancelled request from continuing to consume scheduler
+		// bandwidth and blocking active requests in the round-robin queue.
+		if _, dropped := s.dropped[requestID]; dropped {
+			return nil
+		}
 		queue := s.queues[requestID]
 		if len(queue) < s.perRequestLimit {
 			if len(queue) == 0 {
@@ -85,6 +94,32 @@ func (s *FrameScheduler) Enqueue(frame *Frame) error {
 		}
 		s.cond.Wait()
 	}
+}
+
+// Drop removes all pending frames for the given request and prevents future
+// frames for that request from being enqueued. This should be called when a
+// request has been cancelled so it no longer starves the round-robin scheduler.
+func (s *FrameScheduler) Drop(requestID string) {
+	if requestID == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if s.dropped == nil {
+		s.dropped = make(map[string]struct{})
+	}
+	s.dropped[requestID] = struct{}{}
+	delete(s.queues, requestID)
+	for i := 0; i < len(s.order); i++ {
+		if s.order[i] == requestID {
+			s.removeOrderIndexLocked(i)
+			i--
+		}
+	}
+	s.cond.Broadcast()
 }
 
 func (s *FrameScheduler) Next() (*Frame, error) {

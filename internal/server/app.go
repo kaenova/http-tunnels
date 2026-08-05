@@ -105,6 +105,12 @@ func (a *App) Shutdown() error {
 	return nil
 }
 
+// SetRequestTimeout updates the pending request timeout at runtime. It is
+// primarily exposed for integration tests that need a tight timeout window.
+func (a *App) SetRequestTimeout(ms int) {
+	a.pending.SetTimeout(time.Duration(ms) * time.Millisecond)
+}
+
 // Close closes the server and store
 func (a *App) Close() error {
 	a.pending.Stop()
