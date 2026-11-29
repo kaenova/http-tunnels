@@ -71,15 +71,19 @@ func (a *App) Serve(listener net.Listener) error {
 	mux.HandleFunc("/tunnel", a.handleTunnelWS)
 
 	// Static assets (referenced by admin SPA at root paths)
-	mux.HandleFunc("/assets/", a.handleAssets)
-	mux.HandleFunc("/favicon.svg", a.handleAssets)
-	mux.HandleFunc("/favicon.ico", a.handleAssets)
-	mux.HandleFunc("/icons.svg", a.handleAssets)
+	// Admin-owned paths (assets, admin API, admin app) only resolve on the
+	// admin host. On tunnel hosts they are forwarded through the tunnel so a
+	// backend that genuinely owns /admin keeps working.
+	mux.HandleFunc("/assets/", a.adminPathOwnership(a.handleAssets))
+	mux.HandleFunc("/favicon.svg", a.adminPathOwnership(a.handleAssets))
+	mux.HandleFunc("/favicon.ico", a.adminPathOwnership(a.handleAssets))
+	mux.HandleFunc("/icons.svg", a.adminPathOwnership(a.handleAssets))
 
 	// Admin routes
-	mux.HandleFunc("/api/admin/", a.handleAdminAPI)
-	mux.HandleFunc("/admin/auth/logout", a.handleAdminLogout)
-	mux.HandleFunc("/admin/", a.handleAdminApp)
+	mux.HandleFunc("/api/admin/", a.adminPathOwnership(a.handleAdminAPI))
+	mux.HandleFunc("/admin", a.adminPathOwnership(a.handleAdminApp))
+	mux.HandleFunc("/admin/auth/logout", a.adminPathOwnership(a.handleAdminLogout))
+	mux.HandleFunc("/admin/", a.adminPathOwnership(a.handleAdminApp))
 
 	// Catch-all for tunnel HTTP proxy
 	mux.HandleFunc("/", a.handleTunnelHTTP)
@@ -250,8 +254,52 @@ func (a *App) isAdminHost(r *http.Request) bool {
 		return false
 	}
 	host := normalizeRequestHost(r.Host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
 	adminHost := normalizeRequestHost(a.config.TunnelDomain)
 	return host == adminHost
+}
+
+// adminPathOwnership guards paths that the admin dashboard owns by default
+// (/admin*, /api/admin/*, /assets/*, favicons).
+//
+// Precedence rule: a path is only treated as admin when the request arrives on
+// the admin host AND no tunnel session is registered for that host. On any
+// tunnel host (e.g. uang.t.kaenova.my.id) the request must reach the tunnelled
+// backend, including its own /admin tree — otherwise a single tunnel blindly
+// hijacks /admin for every subdomain, which breaks backends that serve their
+// own /admin (and the bare /admin -> /admin/ redirect leaks to the admin host).
+func (a *App) adminPathOwnership(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if a.isAdminHost(r) && !a.hasTunnelForHost(r) {
+			next(w, r)
+			return
+		}
+		a.handleTunnelHTTP(w, r)
+	}
+}
+
+// hasTunnelForHost reports whether a tunnel session is registered for the
+// request host (exact match or a parent domain suffix match, mirroring
+// handleTunnelHTTP lookup rules).
+func (a *App) hasTunnelForHost(r *http.Request) bool {
+	if a == nil || r == nil {
+		return false
+	}
+	host := normalizeRequestHost(r.Host)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	if _, ok := a.sessions.Get(host); ok {
+		return true
+	}
+	for domain := range a.sessions.GetAll() {
+		if host == domain || strings.HasSuffix(host, "."+domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *App) serveAdminIndex(w http.ResponseWriter, r *http.Request) {

@@ -70,6 +70,7 @@ func NewHarnessTB(tb testing.TB) *TestHarness {
 		DefaultReconnectMaxDelay:     60000,
 		DefaultReconnectMultiplier:   2.0,
 		DefaultReconnectMaxRetries:   0,
+		TunnelDomain:                 "tunnel.test",
 	}
 
 	app, err := server.NewApp(cfg, nil)
@@ -172,6 +173,7 @@ func NewHarnessWithBackendTB(tb testing.TB, handler http.Handler) *TestHarness {
 		DefaultReconnectMaxDelay:     60000,
 		DefaultReconnectMultiplier:   2.0,
 		DefaultReconnectMaxRetries:   0,
+		TunnelDomain:                 "tunnel.test",
 	}
 
 	app, err := server.NewApp(cfg, nil)

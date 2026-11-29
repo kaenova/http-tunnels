@@ -35,7 +35,18 @@ The Go server owns:
 If `r.Host` matches an active tunnel, the request is forwarded through the tunnel first.
 Only non-active hosts fall through to the admin/server routes.
 
-Do not break this precedence when adding new admin paths.
+Admin-owned paths (`/admin`, `/admin/*`, `/api/admin/*`, `/assets/*`, `/favicon*`,
+`/icons.svg`) follow the same rule via `adminPathOwnership`: they are only served
+by the tunnel server when the request arrives on the admin host
+(`config.TunnelDomain`) **and** no tunnel session is registered for that host.
+On any tunnel host the path is forwarded to the backend, so a tunneled app can
+own its own `/admin` — a registered subdomain never hijacks the dashboard, and
+the bare `/admin` → `/admin/` redirect never takes the admin branch on a tunnel
+host.
+
+Do not break this precedence when adding new admin paths. Any new admin-owned
+path must be registered through `a.adminPathOwnership(handler)` rather than
+directly.
 
 ---
 
