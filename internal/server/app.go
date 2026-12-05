@@ -27,9 +27,7 @@ type App struct {
 	assets        fs.FS
 	assetHandler  http.Handler
 	sessions      *TunnelSessionStore
-	wsBridges     *WSBridgeStore
-	wsFrameBuffer map[string][]*protocol.Frame
-	wsBufferMu    sync.Mutex
+	tunnelStateMu sync.Mutex // serializes changes to live membership and persisted tunnel state
 	server        *http.Server
 	reconcileCtx  context.Context
 	reconcileStop context.CancelFunc
@@ -50,8 +48,6 @@ func NewApp(config Config, assets fs.FS) (*App, error) {
 		pending:       NewPendingStore(time.Duration(config.DefaultRequestTimeout) * time.Millisecond),
 		assets:        assets,
 		sessions:      NewTunnelSessionStore(),
-		wsBridges:     NewWSBridgeStore(),
-		wsFrameBuffer: make(map[string][]*protocol.Frame),
 		reconcileCtx:  reconcileCtx,
 		reconcileStop: reconcileStop,
 	}
@@ -291,15 +287,7 @@ func (a *App) hasTunnelForHost(r *http.Request) bool {
 	if h, _, err := net.SplitHostPort(host); err == nil {
 		host = h
 	}
-	if _, ok := a.sessions.Get(host); ok {
-		return true
-	}
-	for domain := range a.sessions.GetAll() {
-		if host == domain || strings.HasSuffix(host, "."+domain) {
-			return true
-		}
-	}
-	return false
+	return a.sessions.HasHost(host)
 }
 
 func (a *App) serveAdminIndex(w http.ResponseWriter, r *http.Request) {

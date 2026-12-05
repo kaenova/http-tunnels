@@ -18,6 +18,7 @@ The client:
 
 - registers a new tunnel with `POST /new_tunnel`
 - connects to the server websocket at `/tunnel`
+- reconnects to the same domain with the original key after an unexpected disconnect, using the server-provided retry policy (or client defaults on older servers)
 - receives streamed request frames from the server
 - forwards them to the local destination server
 - streams response frames back to the server
@@ -28,6 +29,7 @@ The client:
 - Do **not** restore a fixed `http.Client.Timeout` for forwarded destination requests. That breaks SSE and long-lived streams.
 - Request and response bodies are forwarded as websocket **frames**, not as one fully buffered JSON payload.
 - Keep the root CLI entrypoint thin. Put logic in `internal/client`.
+- Scope the scheduler, heartbeat, and backend requests to a single websocket connection. Cancel them on disconnect; never carry queued frames or in-flight requests onto a replacement connection.
 
 ---
 
@@ -36,7 +38,7 @@ The client:
 The server has four responsibilities:
 
 1. create and validate tunnel registrations
-2. proxy tunneled HTTP traffic over a single websocket connection per active domain
+2. proxy tunneled HTTP traffic through a pool of WebSocket connections per active domain
 3. persist analytics and admin metadata in SQLite
 4. serve the authenticated admin SPA and JSON admin API
 
@@ -56,7 +58,13 @@ The server has four responsibilities:
 ### Route precedence
 
 If the incoming host matches an active tunnel session, tunneled traffic wins first.
-That prevents admin or server paths from stealing requests that belong to a live subdomain.
+That prevents admin-owned paths from stealing requests that belong to a live subdomain.
+
+### Same-domain load balancing
+
+Each registration keeps its own domain key, but connections for a domain share one stable tunnel record. Registration is open: clients that request the same subdomain join the same pool. Use open registration only among trusted clients.
+
+Request routing prefers the exact domain, then the closest active parent domain. It reserves a slot on the next available pool member in round-robin order, skipping closed or full connections. If all connections in the matched pool are full, it returns HTTP 503. The selected connection owns the request and all of its frames, including SSE and WebSocket streams; requests aren't replayed on disconnect.
 
 ---
 
@@ -64,7 +72,7 @@ That prevents admin or server paths from stealing requests that belong to a live
 
 Shared protocol types live in `internal/protocol`.
 
-The websocket transport uses typed frames over a **single long-lived websocket per active tunnel**:
+The websocket transport uses typed frames over a **single long-lived WebSocket per tunnel client connection**:
 
 - `register`
 - `registered`
@@ -114,18 +122,8 @@ Key fields:
 - `id` - stable hash of the normalized full domain; reused across reconnects for the same domain so admin analytics stay consolidated
 - `domain`
 - `requested_subdomain`
-- `domain_key_hash`
 - `state`
 
-### Tunnel state reconciliation
-
-The server keeps a lightweight reconciler loop for admin correctness:
-
-- tunnels shown in the active-tunnels admin list should be truly `active`, not merely `pending`
-- `pending` tunnels that never establish a websocket connection are expired to `disconnected`
-- `active` tunnels that no longer have an in-memory websocket session are reconciled back to `disconnected`
-
-This keeps the admin dashboard aligned with real websocket session state, especially after crashes or stale registrations.
 - `created_at`
 - `connected_at`
 - `disconnected_at`
@@ -134,6 +132,20 @@ This keeps the admin dashboard aligned with real websocket session state, especi
 - `total_response_bytes`
 - `request_count`
 - `deleted_at`
+
+### Tunnel state reconciliation
+
+The server keeps a lightweight reconciler loop for admin correctness:
+
+- the active-tunnels list shows domains with live connections, not pending registrations
+- pending registrations that never establish a WebSocket connection expire to disconnected
+- domains stay active while any connection is live; when the last connection drops, the record becomes disconnected
+
+This keeps the dashboard aligned with live connections, including after a restart.
+
+#### `tunnel_domain_keys`
+
+Stores each registration's hashed key under the stable tunnel ID so another registration doesn't invalidate existing clients' keys. Admin deletion revokes these keys and closes every connection in the pool.
 
 #### `request_response_logs`
 Stores request-response analytics for each tunneled request.
@@ -161,7 +173,7 @@ This is the recommended analytics split:
 - Keep tunnel creation analytics in their own table.
 - Do not store full binary payloads in SQLite.
 - Text previews are okay when truncated and clearly optional.
-- Deleting a tunnel from the admin side should close the active connection but keep history unless the product requirements explicitly change.
+- Deleting a tunnel from the admin side should close all of its active connections but keep history unless the product requirements explicitly change.
 
 ---
 

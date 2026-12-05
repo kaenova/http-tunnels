@@ -3,6 +3,7 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -25,14 +26,21 @@ type Options struct {
 	Subdomain  string
 }
 
+type tunnelClient struct {
+	serverURL  *url.URL
+	backendURL *url.URL
+	httpClient *http.Client
+}
+
+// App owns the state of one websocket. Reconnects use a fresh App so that
+// queued frames and backend requests from an old connection cannot carry over.
 type App struct {
-	serverURL    *url.URL
+	ctx          context.Context
+	cancel       context.CancelFunc
 	backendURL   *url.URL
 	httpClient   *http.Client
 	ws           *protocol.Connection
-	connected    bool
 	outbound     *protocol.FrameScheduler
-	done         chan struct{}
 	closeOnce    sync.Once
 	activityMu   sync.Mutex
 	lastActive   time.Time
@@ -52,14 +60,13 @@ type createTunnelResponse struct {
 
 type activeRequest struct {
 	id        string
-	app       *App
+	ctx       context.Context
 	cancel    context.CancelFunc
 	bodyCh    chan []byte
 	bodyR     *io.PipeReader
 	bodyW     *io.PipeWriter
+	bodyEnded bool // only touched by the tunnel read loop
 	wsFrameCh chan *protocol.Frame
-
-	closeBodyOnce sync.Once
 }
 
 func Run(ctx context.Context, options Options) error {
@@ -72,18 +79,8 @@ func Run(ctx context.Context, options Options) error {
 		return err
 	}
 
-	app := &App{
-		serverURL:  serverURL,
-		backendURL: backendURL,
-		httpClient: &http.Client{},
-		outbound:   protocol.NewFrameScheduler(protocol.DefaultPerRequestFrameQueue),
-		done:       make(chan struct{}),
-		requests:   make(map[string]*activeRequest),
-		lastActive: time.Now(),
-	}
-	defer app.Close()
-
-	registration, err := app.createTunnel(ctx, options.Subdomain)
+	client := &tunnelClient{serverURL: serverURL, backendURL: backendURL, httpClient: &http.Client{}}
+	registration, err := client.createTunnel(ctx, options.Subdomain)
 	if err != nil {
 		return err
 	}
@@ -91,24 +88,52 @@ func Run(ctx context.Context, options Options) error {
 	if registration.ServerMessage != "" {
 		log.Printf("Server message: %s", registration.ServerMessage)
 	}
+	return client.runTunnel(ctx, registration)
+}
 
-	if err := app.connectAndRegister(ctx, registration); err != nil {
+func (c *tunnelClient) runTunnel(ctx context.Context, registration *createTunnelResponse) error {
+	ws, cfg, err := c.connectAndRegister(ctx, registration)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
 		return err
 	}
+	for {
+		fmt.Fprintf(os.Stderr, "[http-tunnels] websocket connected, final domain: %s\n", registration.Domain)
+		log.Printf("Proxying to: %s", c.backendURL)
+		err = c.serveConnection(ctx, ws)
+		if ctx.Err() != nil {
+			return nil
+		}
+		ws, cfg, err = c.reconnect(ctx, registration, cfg, err)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+	}
+}
 
-	fmt.Fprintf(os.Stderr, "[http-tunnels] websocket connected, final domain: %s\n", registration.Domain)
-	log.Printf("Connected! Tunnel: %s", registration.Domain)
-	log.Printf("Proxying to: %s", backendURL.String())
-
-	go app.writeLoop()
-	go app.heartbeatLoop()
-
-	go func() {
-		<-ctx.Done()
-		app.Close()
-	}()
-
-	return app.readLoop()
+func (c *tunnelClient) serveConnection(ctx context.Context, ws *protocol.Connection) error {
+	sessionCtx, cancel := context.WithCancel(ctx)
+	session := &App{
+		ctx:        sessionCtx,
+		cancel:     cancel,
+		backendURL: c.backendURL,
+		httpClient: c.httpClient,
+		ws:         ws,
+		outbound:   protocol.NewFrameScheduler(protocol.DefaultPerRequestFrameQueue),
+		requests:   make(map[string]*activeRequest),
+		lastActive: time.Now(),
+	}
+	stop := context.AfterFunc(sessionCtx, session.Close)
+	defer stop()
+	defer session.Close()
+	go session.writeLoop()
+	go session.heartbeatLoop()
+	return session.readLoop()
 }
 
 func normalizeServerURL(host string) (*url.URL, error) {
@@ -144,8 +169,8 @@ func normalizeBackendURL(raw string) (*url.URL, error) {
 	return parsed, nil
 }
 
-func (a *App) createTunnel(ctx context.Context, subdomain string) (*createTunnelResponse, error) {
-	createURL := fmt.Sprintf("%s://%s/new_tunnel", a.serverURL.Scheme, a.serverURL.Host)
+func (c *tunnelClient) createTunnel(ctx context.Context, subdomain string) (*createTunnelResponse, error) {
+	createURL := fmt.Sprintf("%s://%s/new_tunnel", c.serverURL.Scheme, c.serverURL.Host)
 	if subdomain = strings.TrimSpace(subdomain); subdomain != "" {
 		createURL += "?subdomain=" + url.QueryEscape(subdomain)
 	}
@@ -154,7 +179,7 @@ func (a *App) createTunnel(ctx context.Context, subdomain string) (*createTunnel
 	if err != nil {
 		return nil, err
 	}
-	resp, err := a.httpClient.Do(req)
+	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create tunnel: %w", err)
 	}
@@ -174,62 +199,74 @@ func (a *App) createTunnel(ctx context.Context, subdomain string) (*createTunnel
 	return &result, nil
 }
 
-func (a *App) connectAndRegister(ctx context.Context, registration *createTunnelResponse) error {
+var errRegistrationRejected = errors.New("tunnel registration rejected")
+
+const registrationTimeout = 15 * time.Second
+
+func (c *tunnelClient) connectAndRegister(ctx context.Context, registration *createTunnelResponse) (*protocol.Connection, ReconnectConfig, error) {
+	ctx, cancel := context.WithTimeout(ctx, registrationTimeout)
+	defer cancel()
+
 	wsScheme := "ws"
-	if a.serverURL.Scheme == "https" {
+	if c.serverURL.Scheme == "https" {
 		wsScheme = "wss"
 	}
 	wsURL := fmt.Sprintf("%s://%s/tunnel?domain=%s&domain_key=%s",
 		wsScheme,
-		a.serverURL.Host,
+		c.serverURL.Host,
 		url.QueryEscape(registration.Domain),
 		url.QueryEscape(registration.DomainKey),
 	)
 
 	dialer := websocket.Dialer{EnableCompression: true}
-	log.Printf("Dialing tunnel websocket: %s", wsURL)
-	conn, _, err := dialer.DialContext(ctx, wsURL, nil)
+	log.Printf("Dialing tunnel websocket: server=%s domain=%s", c.serverURL.Host, registration.Domain)
+	conn, response, err := dialer.DialContext(ctx, wsURL, nil)
 	if err != nil {
-		return fmt.Errorf("websocket connection failed: %w", err)
+		if response != nil {
+			defer response.Body.Close()
+			if response.StatusCode == http.StatusForbidden || response.StatusCode == http.StatusUnauthorized {
+				return nil, ReconnectConfig{}, fmt.Errorf("%w: %s", errRegistrationRejected, response.Status)
+			}
+		}
+		return nil, ReconnectConfig{}, fmt.Errorf("websocket connection failed: %w", err)
 	}
-	log.Printf("Tunnel websocket connected: server=%s domain=%s", a.serverURL.Host, registration.Domain)
+
 	ws := protocol.NewConnection(conn)
+	stop := context.AfterFunc(ctx, func() { _ = ws.Close() })
+	registered := false
+	defer func() {
+		if !registered {
+			stop()
+			_ = ws.Close()
+		}
+	}()
 	if err := ws.Send(&protocol.Frame{
-		Type:           protocol.FrameType_REGISTER,
-		Domain:         registration.Domain,
-		DomainKey:      registration.DomainKey,
-		ClientVersion:  Version,
+		Type:          protocol.FrameType_REGISTER,
+		Domain:        registration.Domain,
+		DomainKey:     registration.DomainKey,
+		ClientVersion: Version,
 	}); err != nil {
-		_ = ws.Close()
-		return fmt.Errorf("register failed: %w", err)
+		return nil, ReconnectConfig{}, fmt.Errorf("register failed: %w", err)
 	}
 
 	frame, err := ws.ReadFrame()
 	if err != nil {
-		_ = ws.Close()
-		return fmt.Errorf("registration failed: %w", err)
+		return nil, ReconnectConfig{}, fmt.Errorf("registration failed: %w", err)
 	}
 	if frame.GetType() != protocol.FrameType_REGISTERED {
-		_ = ws.Close()
-		return fmt.Errorf("unexpected register response: %v", frame.GetType())
+		return nil, ReconnectConfig{}, fmt.Errorf("unexpected register response: %v", frame.GetType())
 	}
-	registration.ID = frame.GetTunnelId()
-	a.ws = ws
-	a.connected = true
-	a.markActivity()
-	return nil
+	if !stop() || ctx.Err() != nil {
+		return nil, ReconnectConfig{}, ctx.Err()
+	}
+	registered = true
+	return ws, reconnectConfig(frame.GetConfig().GetReconnect()), nil
 }
 
 func (a *App) readLoop() error {
 	for {
 		frame, err := a.ws.ReadFrame()
 		if err != nil {
-			select {
-			case <-a.done:
-				return nil
-			default:
-			}
-			log.Printf("Tunnel websocket disconnected: %v", err)
 			return err
 		}
 		a.markActivity()
@@ -258,11 +295,11 @@ func (a *App) readLoop() error {
 }
 
 func (a *App) handleRequestStart(frame *protocol.Frame) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(a.ctx)
 	bodyR, bodyW := io.Pipe()
 	request := &activeRequest{
 		id:        frame.GetRequestId(),
-		app:       a,
+		ctx:       ctx,
 		cancel:    cancel,
 		bodyCh:    make(chan []byte, protocol.DefaultPerRequestFrameQueue),
 		bodyR:     bodyR,
@@ -280,7 +317,7 @@ func (a *App) handleRequestStart(frame *protocol.Frame) {
 
 func (a *App) handleRequestBody(frame *protocol.Frame) {
 	request := a.getRequest(frame.GetRequestId())
-	if request == nil {
+	if request == nil || request.bodyEnded {
 		return
 	}
 	chunk := frame.GetChunk()
@@ -291,13 +328,14 @@ func (a *App) handleRequestBody(frame *protocol.Frame) {
 	copy(copied, chunk)
 	select {
 	case request.bodyCh <- copied:
-	case <-a.done:
+	case <-request.ctx.Done():
 	}
 }
 
 func (a *App) handleRequestEnd(frame *protocol.Frame) {
-	if request := a.getRequest(frame.GetRequestId()); request != nil {
-		request.closeBody(nil)
+	if request := a.getRequest(frame.GetRequestId()); request != nil && !request.bodyEnded {
+		request.bodyEnded = true
+		close(request.bodyCh)
 	}
 }
 
@@ -306,12 +344,10 @@ func (a *App) handleRequestCancel(frame *protocol.Frame) {
 	if request == nil {
 		return
 	}
+	// Purge queued response frames before cancelling the backend request.
+	a.outbound.Drop(request.id)
 	request.cancel()
-	request.closeBody(context.Canceled)
-	a.deleteRequest(frame.GetRequestId())
-	// Purge any response frames already queued for this cancelled request so
-	// they do not continue to consume scheduler bandwidth.
-	a.outbound.Drop(frame.GetRequestId())
+	a.deleteRequest(request.id)
 }
 
 func (a *App) handleWebSocketFrame(frame *protocol.Frame) {
@@ -321,14 +357,14 @@ func (a *App) handleWebSocketFrame(frame *protocol.Frame) {
 	}
 	select {
 	case request.wsFrameCh <- frame:
-	case <-a.done:
+	case <-request.ctx.Done():
 	}
 }
 
 func (a *App) proxyRequest(ctx context.Context, request *activeRequest, frame *protocol.Frame) {
 	defer a.deleteRequest(request.id)
 	defer request.cancel()
-	defer request.closeBody(nil)
+	defer request.bodyR.Close()
 
 	destination, err := protocol.BuildDestinationURL(a.backendURL, frame.GetPath())
 	if err != nil {
@@ -408,23 +444,19 @@ func (a *App) proxyRequest(ctx context.Context, request *activeRequest, frame *p
 
 func (r *activeRequest) bodyPump() {
 	defer r.bodyW.Close()
-	for chunk := range r.bodyCh {
-		if len(chunk) == 0 {
-			continue
-		}
-		if _, err := r.bodyW.Write(chunk); err != nil {
+	for {
+		select {
+		case <-r.ctx.Done():
 			return
+		case chunk, ok := <-r.bodyCh:
+			if !ok {
+				return
+			}
+			if _, err := r.bodyW.Write(chunk); err != nil {
+				return
+			}
 		}
 	}
-}
-
-func (r *activeRequest) closeBody(err error) {
-	r.closeBodyOnce.Do(func() {
-		close(r.bodyCh)
-		if err != nil {
-			_ = r.bodyW.CloseWithError(err)
-		}
-	})
 }
 
 func getHeaderValue(headers map[string][]string, key string) string {
@@ -475,6 +507,8 @@ func (a *App) proxyWebSocket(ctx context.Context, request *activeRequest, frame 
 		return
 	}
 	defer backendConn.Close()
+	stop := context.AfterFunc(ctx, func() { _ = backendConn.Close() })
+	defer stop()
 
 	// Send 101 RESPONSE_START to tunnel
 	responseHeaders := make(map[string]*protocol.StringList)
@@ -493,7 +527,9 @@ func (a *App) proxyWebSocket(ctx context.Context, request *activeRequest, frame 
 	}
 
 	// Bridge goroutine: backend -> tunnel
+	backendDone := make(chan struct{})
 	go func() {
+		defer close(backendDone)
 		for {
 			msgType, data, err := backendConn.ReadMessage()
 			if err != nil {
@@ -552,7 +588,15 @@ func (a *App) proxyWebSocket(ctx context.Context, request *activeRequest, frame 
 	}()
 
 	// Main loop: tunnel -> backend
-	for wsFrame := range request.wsFrameCh {
+	for {
+		var wsFrame *protocol.Frame
+		select {
+		case <-ctx.Done():
+			return
+		case <-backendDone:
+			return
+		case wsFrame = <-request.wsFrameCh:
+		}
 		var msgType int
 		var data []byte
 		switch wsFrame.Type {
@@ -599,12 +643,8 @@ func (a *App) getRequest(requestID string) *activeRequest {
 
 func (a *App) deleteRequest(requestID string) {
 	a.requestsMu.Lock()
-	request := a.requests[requestID]
+	defer a.requestsMu.Unlock()
 	delete(a.requests, requestID)
-	a.requestsMu.Unlock()
-	if request != nil {
-		request.closeBody(nil)
-	}
 }
 
 func (a *App) enqueueResponseError(requestID string, status int, err error) {
@@ -639,7 +679,7 @@ func (a *App) heartbeatLoop() {
 	defer ticker.Stop()
 	for {
 		select {
-		case <-a.done:
+		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
 			if a.shouldCloseForMissedPong() {
@@ -660,22 +700,9 @@ func (a *App) heartbeatLoop() {
 
 func (a *App) Close() {
 	a.closeOnce.Do(func() {
-		if a.connected {
-			fmt.Fprintln(os.Stderr, "[http-tunnels] websocket disconnected")
-		}
-		log.Printf("Closing tunnel websocket")
-		close(a.done)
+		a.cancel()
 		a.outbound.Close()
-		if a.ws != nil {
-			_ = a.ws.Close()
-		}
-		a.requestsMu.Lock()
-		for id, request := range a.requests {
-			request.cancel()
-			request.closeBody(context.Canceled)
-			delete(a.requests, id)
-		}
-		a.requestsMu.Unlock()
+		_ = a.ws.Close()
 	})
 }
 

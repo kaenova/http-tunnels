@@ -36,15 +36,9 @@ func (a *App) reconcileTunnelState() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	activeTunnelIDs := make([]string, 0)
-	for _, session := range a.sessions.GetAll() {
-		if session == nil || session.TunnelID == "" {
-			continue
-		}
-		activeTunnelIDs = append(activeTunnelIDs, session.TunnelID)
-	}
-
-	if err := a.store.ReconcileActiveTunnelStates(ctx, activeTunnelIDs); err != nil {
+	a.tunnelStateMu.Lock()
+	defer a.tunnelStateMu.Unlock()
+	if err := a.store.ReconcileActiveTunnelStates(ctx, a.sessions.ActiveTunnelIDs()); err != nil {
 		log.Printf("reconcile active tunnel states failed: %v", err)
 	}
 	if err := a.store.ExpirePendingTunnels(ctx, time.Now().UTC().Add(-stalePendingTunnelAge)); err != nil {

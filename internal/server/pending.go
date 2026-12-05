@@ -5,6 +5,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kaenova/http-tunnels/internal/protocol"
 )
 
 // ErrRequestTimeout is returned when a pending request times out
@@ -15,14 +17,13 @@ type PendingRequest struct {
 	ID         string
 	TunnelID   string
 	Method     string
-	Path       string
-	Headers    map[string][]string
-	ContentLen int64
+	Session    *TunnelSession
 	ResponseCh chan *PendingResponse
 	ErrorCh    chan error
 	bodyCh     chan []byte
+	wsCh       chan *protocol.Frame
+	done       chan struct{}
 	CreatedAt  time.Time
-	LogEntry   *RequestResponseLog // for request/response logging
 
 	responseStarted atomic.Bool
 	closeBodyOnce   sync.Once
@@ -57,7 +58,6 @@ func (r *PendingRequest) Fail(err error) {
 	case r.ErrorCh <- err:
 	default:
 	}
-	r.CloseBody()
 }
 
 // PendingResponse is the response received from the client via the main WS.
@@ -121,12 +121,12 @@ func (ps *PendingStore) CleanupByTunnel(tunnelID string) {
 	}
 }
 
-// FailByTunnel fails and removes all pending requests for a given tunnel.
-func (ps *PendingStore) FailByTunnel(tunnelID string, err error) {
+// FailBySession fails only the requests routed to this connection.
+func (ps *PendingStore) FailBySession(session *TunnelSession, err error) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	for id, req := range ps.requests {
-		if req.TunnelID != tunnelID {
+		if req.Session != session {
 			continue
 		}
 		delete(ps.requests, id)

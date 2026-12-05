@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -272,7 +273,7 @@ func (a *App) handleTunnelDetailAPI(w http.ResponseWriter, r *http.Request, suff
 		}
 		writeJSON(w, http.StatusOK, response)
 	case http.MethodDelete:
-		if err := a.store.DeleteTunnel(r.Context(), tunnelID); err != nil {
+		if err := a.deleteTunnel(r.Context(), tunnelID); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				http.NotFound(w, r)
 				return
@@ -280,26 +281,20 @@ func (a *App) handleTunnelDetailAPI(w http.ResponseWriter, r *http.Request, suff
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 			return
 		}
-		a.closeTunnelSession(tunnelID)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 	}
 }
 
-func (a *App) closeTunnelSession(tunnelID string) {
-	var targetHost string
-	var targetSession *TunnelSession
-	for domain, session := range a.sessions.GetAll() {
-		if session.TunnelID == tunnelID {
-			targetHost = domain
-			targetSession = session
-			break
-		}
+func (a *App) deleteTunnel(ctx context.Context, tunnelID string) error {
+	a.tunnelStateMu.Lock()
+	defer a.tunnelStateMu.Unlock()
+	if err := a.store.DeleteTunnel(ctx, tunnelID); err != nil {
+		return err
 	}
-	if targetSession == nil {
-		return
+	for _, session := range a.sessions.RemoveTunnel(tunnelID) {
+		_ = session.Close()
 	}
-	a.sessions.Delete(targetHost)
-	targetSession.Conn.Close()
+	return nil
 }

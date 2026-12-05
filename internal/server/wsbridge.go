@@ -40,44 +40,6 @@ func (b *WSBridge) Close() {
 	})
 }
 
-// WSBridgeStore holds active WebSocket bridges keyed by request ID.
-type WSBridgeStore struct {
-	mu      sync.RWMutex
-	bridges map[string]*WSBridge
-}
-
-// NewWSBridgeStore creates a new bridge store.
-func NewWSBridgeStore() *WSBridgeStore {
-	return &WSBridgeStore{
-		bridges: make(map[string]*WSBridge),
-	}
-}
-
-// Set registers a bridge.
-func (s *WSBridgeStore) Set(requestID string, bridge *WSBridge) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.bridges[requestID] = bridge
-}
-
-// Get retrieves a bridge by request ID.
-func (s *WSBridgeStore) Get(requestID string) (*WSBridge, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	b, ok := s.bridges[requestID]
-	return b, ok
-}
-
-// Delete removes a bridge and closes it.
-func (s *WSBridgeStore) Delete(requestID string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if b, ok := s.bridges[requestID]; ok {
-		b.Close()
-		delete(s.bridges, requestID)
-	}
-}
-
 // forwardUserToTunnel reads from the user WebSocket and sends frames to the tunnel.
 func (b *WSBridge) forwardUserToTunnel() {
 	defer b.Close()

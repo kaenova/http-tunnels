@@ -2,9 +2,58 @@ package server
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestTunnelDomainKeyMigrationAndRevocation(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "tunnels.db")
+	store, err := OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, err := store.CreateTunnel(ctx, "demo", "demo.localhost", "legacy-key", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model a database from before the keys were stored separately.
+	if _, err := store.db.ExecContext(ctx, "DROP TABLE tunnel_domain_keys"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	if _, err := store.CreateTunnel(ctx, "demo", record.Domain, "second-key", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"legacy-key", "second-key"} {
+		got, err := store.FindTunnelForConnection(ctx, record.Domain, key)
+		if err != nil || got.ID != record.ID {
+			t.Fatalf("key %q: got ID %q, err %v; want ID %q", key, got.ID, err, record.ID)
+		}
+	}
+	if err := store.DeleteTunnel(ctx, record.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateTunnel(ctx, "demo", record.Domain, "third-key", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"legacy-key", "second-key"} {
+		if _, err := store.FindTunnelForConnection(ctx, record.Domain, key); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("old key %q: got err %v, want sql.ErrNoRows", key, err)
+		}
+	}
+}
 
 func TestListActiveTunnelsExcludesPending(t *testing.T) {
 	store, err := OpenStore(":memory:")

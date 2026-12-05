@@ -100,16 +100,6 @@ func (s *Store) execContextBusyRetry(ctx context.Context, query string, args ...
 	})
 }
 
-func (s *Store) execResultContextBusyRetry(ctx context.Context, query string, args ...any) (sql.Result, error) {
-	var result sql.Result
-	err := s.execBusyRetry(func() error {
-		var err error
-		result, err = s.db.ExecContext(ctx, query, args...)
-		return err
-	})
-	return result, err
-}
-
 func (s *Store) beginTxBusyRetry(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
 	var tx *sql.Tx
 	err := s.execBusyRetry(func() error {
@@ -236,6 +226,13 @@ func (s *Store) migrate() error {
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_tunnels_domain_state ON tunnels(domain, state, deleted_at, created_at DESC);`,
 		`CREATE INDEX IF NOT EXISTS idx_tunnels_state_created_at ON tunnels(state, deleted_at, created_at DESC);`,
+		`CREATE TABLE IF NOT EXISTS tunnel_domain_keys (
+			tunnel_id TEXT NOT NULL REFERENCES tunnels(id),
+			domain_key_hash TEXT NOT NULL,
+			PRIMARY KEY(tunnel_id, domain_key_hash)
+		);`,
+		`INSERT OR IGNORE INTO tunnel_domain_keys (tunnel_id, domain_key_hash)
+		  SELECT id, domain_key_hash FROM tunnels WHERE deleted_at IS NULL;`,
 		`CREATE TABLE IF NOT EXISTS request_response_logs (
 			id TEXT PRIMARY KEY,
 			tunnel_id TEXT NOT NULL,
@@ -291,7 +288,7 @@ func (s *Store) CreateTunnel(ctx context.Context, requestedSubdomain, domain, do
 	now := time.Now().UTC()
 	record := TunnelRecord{
 		ID:                 stableTunnelID(domain),
-		Domain:             domain,
+		Domain:             protocol.NormalizeHost(domain),
 		RequestedSubdomain: requestedSubdomain,
 		State:              "pending",
 		CreatedAt:          now,
@@ -299,21 +296,29 @@ func (s *Store) CreateTunnel(ctx context.Context, requestedSubdomain, domain, do
 		UserAgent:          userAgent,
 	}
 
-	err := s.execContextBusyRetry(ctx, `
-		INSERT INTO tunnels (
-			id, domain, requested_subdomain, domain_key_hash, state, created_at, connected_at, disconnected_at, last_activity_at, remote_addr, user_agent, deleted_at
-		) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL)
-		ON CONFLICT(id) DO UPDATE SET
-			domain = excluded.domain,
-			requested_subdomain = excluded.requested_subdomain,
-			domain_key_hash = excluded.domain_key_hash,
-			state = 'pending',
-			connected_at = NULL,
-			disconnected_at = NULL,
-			remote_addr = excluded.remote_addr,
-			user_agent = excluded.user_agent,
-			deleted_at = NULL
-	`, record.ID, record.Domain, nullableString(record.RequestedSubdomain), domainKeyHash, record.State, record.CreatedAt, nullableString(record.RemoteAddr), nullableString(record.UserAgent))
+	err := s.withTunnelTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `
+			INSERT INTO tunnels (
+				id, domain, requested_subdomain, domain_key_hash, state, created_at, connected_at, disconnected_at, last_activity_at, remote_addr, user_agent, deleted_at
+			) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?, NULL)
+			ON CONFLICT(id) DO UPDATE SET
+				domain = excluded.domain,
+				requested_subdomain = excluded.requested_subdomain,
+				domain_key_hash = excluded.domain_key_hash,
+				state = CASE WHEN tunnels.state = 'active' THEN 'active' ELSE 'pending' END,
+				connected_at = CASE WHEN tunnels.state = 'active' THEN tunnels.connected_at ELSE NULL END,
+				disconnected_at = NULL,
+				remote_addr = CASE WHEN tunnels.state = 'active' THEN tunnels.remote_addr ELSE excluded.remote_addr END,
+				user_agent = CASE WHEN tunnels.state = 'active' THEN tunnels.user_agent ELSE excluded.user_agent END,
+				deleted_at = NULL
+		`, record.ID, record.Domain, nullableString(record.RequestedSubdomain), domainKeyHash, record.State, record.CreatedAt, nullableString(record.RemoteAddr), nullableString(record.UserAgent))
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO tunnel_domain_keys (tunnel_id, domain_key_hash) VALUES (?, ?)
+			ON CONFLICT DO NOTHING`, record.ID, domainKeyHash)
+		return err
+	})
 	if err != nil {
 		return TunnelRecord{}, fmt.Errorf("creating tunnel failed: %w", err)
 	}
@@ -355,10 +360,10 @@ func (s *Store) FindTunnelForConnection(ctx context.Context, domain, domainKeyHa
 		SELECT id, domain, requested_subdomain, state, created_at, connected_at, disconnected_at, last_activity_at,
 		       total_request_bytes, total_response_bytes, request_count, remote_addr, user_agent, client_version, deleted_at
 		FROM tunnels
-		WHERE domain = ? AND domain_key_hash = ? AND deleted_at IS NULL AND state != 'deleted'
-		ORDER BY created_at DESC
-		LIMIT 1
-	`, domain, domainKeyHash)
+		WHERE id = ? AND deleted_at IS NULL AND EXISTS (
+			SELECT 1 FROM tunnel_domain_keys WHERE tunnel_id = tunnels.id AND domain_key_hash = ?
+		)
+	`, stableTunnelID(domain), domainKeyHash)
 	return scanTunnelRecord(row)
 }
 
@@ -379,10 +384,8 @@ func (s *Store) MarkTunnelDisconnected(ctx context.Context, tunnelID string) err
 	now := time.Now().UTC()
 	err := s.execContextBusyRetry(ctx, `
 		UPDATE tunnels
-		SET state = CASE WHEN deleted_at IS NULL THEN 'disconnected' ELSE 'deleted' END,
-		    disconnected_at = ?,
-		    last_activity_at = COALESCE(last_activity_at, ?)
-		WHERE id = ?
+		SET state = 'disconnected', disconnected_at = ?, last_activity_at = COALESCE(last_activity_at, ?)
+		WHERE id = ? AND state = 'active' AND deleted_at IS NULL
 	`, now, now, tunnelID)
 	if err != nil {
 		return fmt.Errorf("marking tunnel disconnected failed: %w", err)
@@ -392,22 +395,39 @@ func (s *Store) MarkTunnelDisconnected(ctx context.Context, tunnelID string) err
 
 func (s *Store) DeleteTunnel(ctx context.Context, tunnelID string) error {
 	now := time.Now().UTC()
-	result, err := s.execResultContextBusyRetry(ctx, `
-		UPDATE tunnels
-		SET state = 'deleted', deleted_at = ?, disconnected_at = COALESCE(disconnected_at, ?)
-		WHERE id = ?
-	`, now, now, tunnelID)
-	if err != nil {
-		return fmt.Errorf("deleting tunnel failed: %w", err)
-	}
-	rowsAffected, err := result.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("deleting tunnel failed: %w", err)
-	}
-	if rowsAffected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
+	return s.withTunnelTx(ctx, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `
+			UPDATE tunnels
+			SET state = 'deleted', deleted_at = ?, disconnected_at = COALESCE(disconnected_at, ?)
+			WHERE id = ? AND deleted_at IS NULL
+		`, now, now, tunnelID)
+		if err != nil {
+			return err
+		}
+		rowsAffected, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if rowsAffected == 0 {
+			return sql.ErrNoRows
+		}
+		_, err = tx.ExecContext(ctx, `DELETE FROM tunnel_domain_keys WHERE tunnel_id = ?`, tunnelID)
+		return err
+	})
+}
+
+func (s *Store) withTunnelTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	return s.execBusyRetry(func() error {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if err := fn(tx); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
 }
 
 func (s *Store) GetTunnelByID(ctx context.Context, tunnelID string) (TunnelRecord, error) {

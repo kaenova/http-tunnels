@@ -2,6 +2,8 @@ package server
 
 import (
 	"log"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,81 +11,175 @@ import (
 	"github.com/kaenova/http-tunnels/internal/protocol"
 )
 
-// TunnelSessionStore manages active tunnel sessions (main WS connections)
+// TunnelSessionStore groups live connections by domain for request routing.
 type TunnelSessionStore struct {
-	mu       sync.RWMutex
-	sessions map[string]*TunnelSession // domain -> session
+	mu    sync.RWMutex
+	pools map[string]*tunnelPool
 }
 
-// NewTunnelSessionStore creates a new session store
+type tunnelPool struct {
+	sessions []*TunnelSession
+	next     int // index of the next round-robin candidate
+}
+
 func NewTunnelSessionStore() *TunnelSessionStore {
-	return &TunnelSessionStore{
-		sessions: make(map[string]*TunnelSession),
+	return &TunnelSessionStore{pools: make(map[string]*tunnelPool)}
+}
+
+func (s *TunnelSessionStore) Add(session *TunnelSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pool := s.pools[session.Domain]
+	if pool == nil {
+		pool = &tunnelPool{}
+		s.pools[session.Domain] = pool
+	}
+	pool.sessions = append(pool.sessions, session)
+}
+
+// Remove removes only this connection, leaving other members of the domain active.
+func (s *TunnelSessionStore) Remove(session *TunnelSession) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pool := s.pools[session.Domain]
+	if pool == nil {
+		return
+	}
+	for i, candidate := range pool.sessions {
+		if candidate != session {
+			continue
+		}
+		pool.sessions = slices.Delete(pool.sessions, i, i+1)
+		if len(pool.sessions) == 0 {
+			delete(s.pools, session.Domain)
+			return
+		}
+		if i < pool.next {
+			pool.next--
+		}
+		pool.next %= len(pool.sessions)
+		return
 	}
 }
 
-// Get retrieves a session by domain
-func (s *TunnelSessionStore) Get(domain string) (*TunnelSession, bool) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	sess, ok := s.sessions[domain]
-	return sess, ok
-}
-
-// Set stores a session, returning the previous one if any
-func (s *TunnelSessionStore) Set(domain string, session *TunnelSession) *TunnelSession {
+// RemoveTunnel detaches all connections belonging to a deleted tunnel record.
+func (s *TunnelSessionStore) RemoveTunnel(tunnelID string) []*TunnelSession {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	prev := s.sessions[domain]
-	s.sessions[domain] = session
-	return prev
-}
-
-// Delete removes a session
-func (s *TunnelSessionStore) Delete(domain string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	delete(s.sessions, domain)
-}
-
-// GetAll returns all sessions (for iteration)
-func (s *TunnelSessionStore) GetAll() map[string]*TunnelSession {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	result := make(map[string]*TunnelSession, len(s.sessions))
-	for k, v := range s.sessions {
-		result[k] = v
+	for domain, pool := range s.pools {
+		if pool.sessions[0].TunnelID == tunnelID {
+			delete(s.pools, domain)
+			return pool.sessions
+		}
 	}
-	return result
+	return nil
 }
 
-// Count returns the number of active sessions
+// matchPool prefers the exact host, then the closest parent domain. Caller holds mu.
+func (s *TunnelSessionStore) matchPool(host string) *tunnelPool {
+	for host != "" {
+		if pool := s.pools[host]; pool != nil {
+			for _, session := range pool.sessions {
+				if !session.isClosed() {
+					return pool
+				}
+			}
+		}
+		_, host, _ = strings.Cut(host, ".")
+	}
+	return nil
+}
+
+func (s *TunnelSessionStore) HasHost(host string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.matchPool(host) != nil
+}
+
+// Reserve selects and reserves a slot together so concurrent requests cannot
+// exceed a connection's limit. A nil session with found=true means the pool is full.
+func (s *TunnelSessionStore) Reserve(host string) (session *TunnelSession, found bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	pool := s.matchPool(host)
+	if pool == nil {
+		return nil, false
+	}
+	for offset := range pool.sessions {
+		i := (pool.next + offset) % len(pool.sessions)
+		candidate := pool.sessions[i]
+		if !candidate.isClosed() && candidate.canAcceptRequest() {
+			candidate.activeCount.Add(1)
+			pool.next = (i + 1) % len(pool.sessions)
+			return candidate, true
+		}
+	}
+	return nil, true
+}
+
+func (s *TunnelSessionStore) ActiveTunnelIDs() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ids := make([]string, 0, len(s.pools))
+	for _, pool := range s.pools {
+		for _, session := range pool.sessions {
+			if !session.isClosed() {
+				ids = append(ids, session.TunnelID)
+				break
+			}
+		}
+	}
+	return ids
+}
+
+// HasLiveSession tests the exact domain without falling back to a parent.
+func (s *TunnelSessionStore) HasLiveSession(domain string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if pool := s.pools[domain]; pool != nil {
+		for _, session := range pool.sessions {
+			if !session.isClosed() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *TunnelSessionStore) Count() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return len(s.sessions)
+	count := 0
+	for _, pool := range s.pools {
+		for _, session := range pool.sessions {
+			if !session.isClosed() {
+				count++
+			}
+		}
+	}
+	return count
 }
 
 func (s *TunnelSessionStore) ActiveRequestCount() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	total := 0
-	for _, session := range s.sessions {
-		if session == nil {
-			continue
+	for _, pool := range s.pools {
+		for _, session := range pool.sessions {
+			if !session.isClosed() {
+				total += int(session.activeCount.Load())
+			}
 		}
-		total += int(atomic.LoadInt32(&session.activeCount))
 	}
 	return total
 }
 
-// TunnelSession represents an active tunnel connection
 type TunnelSession struct {
 	TunnelID      string
 	Domain        string
 	Conn          *protocol.Connection
 	MaxConcurrent int
-	activeCount   int32 // atomic counter for active requests
+	activeCount   atomic.Int64
 
 	outbound  *protocol.FrameScheduler
 	done      chan struct{}
@@ -136,22 +232,22 @@ func (s *TunnelSession) Done() <-chan struct{} {
 	return s.done
 }
 
-// CanAcceptRequest checks if the tunnel can accept another request
-func (s *TunnelSession) CanAcceptRequest() bool {
-	if s.MaxConcurrent <= 0 {
-		return true // unlimited
+func (s *TunnelSession) isClosed() bool {
+	select {
+	case <-s.done:
+		return true
+	default:
+		return false
 	}
-	return atomic.LoadInt32(&s.activeCount) < int32(s.MaxConcurrent)
 }
 
-// IncrementActive increments the active request count
-func (s *TunnelSession) IncrementActive() {
-	atomic.AddInt32(&s.activeCount, 1)
+func (s *TunnelSession) canAcceptRequest() bool {
+	return s.MaxConcurrent <= 0 || s.activeCount.Load() < int64(s.MaxConcurrent)
 }
 
-// DecrementActive decrements the active request count
-func (s *TunnelSession) DecrementActive() {
-	atomic.AddInt32(&s.activeCount, -1)
+// Release frees the slot reserved for a request on this session.
+func (s *TunnelSession) Release() {
+	s.activeCount.Add(-1)
 }
 
 func (s *TunnelSession) MarkActivity() {
