@@ -112,6 +112,10 @@ The server rotates new requests across connected clients, skipping any that have
 
 Subdomain registration is open. Anyone who can register on the server can join a pool by requesting its subdomain, so use this setup only among trusted tunnel clients.
 
+### Automatic reconnect
+
+If an established tunnel connection drops, the client automatically retries the same domain and key with exponential backoff. It does not replay in-flight requests. Retries stop when you quit the client, the server rejects the key, or the server-configured retry limit is reached.
+
 ### Self-update the client
 
 ```bash
@@ -234,6 +238,11 @@ Main admin routes:
 | `LISTEN_ADDR` | `:80` | Server listen address. The Docker image sets this explicitly. |
 | `DB_PATH` | `http-tunnels.db` | SQLite database file path. The Docker image overrides this to `/data/http-tunnels.db`. |
 | `SERVER_MESSAGE` | _empty_ | Optional message returned during tunnel registration. |
+| `DEFAULT_RECONNECT_ENABLED` | `true` | Allow clients to reconnect after an established tunnel drops. |
+| `DEFAULT_RECONNECT_INITIAL_DELAY` | `1000` | Initial reconnect delay before jitter, in milliseconds. |
+| `DEFAULT_RECONNECT_MAX_DELAY` | `60000` | Maximum reconnect delay, in milliseconds. |
+| `DEFAULT_RECONNECT_MULTIPLIER` | `2.0` | Backoff growth factor. |
+| `DEFAULT_RECONNECT_MAX_RETRIES` | `0` | Reconnect attempts per disconnect; `0` means unlimited. |
 | `WEB_PASSWORD` | _empty_ | Required to log in to the admin dashboard. |
 | `WEB_SESSION_SECRET` | `WEB_PASSWORD` | HMAC secret used for the admin auth cookie. |
 | `COOKIE_SECURE` | `false` | Set `true` when serving the admin app behind HTTPS. The Docker image defaults it to `false`. |

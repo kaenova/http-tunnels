@@ -1,9 +1,16 @@
 package client
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
 	"math"
 	"math/rand"
+	"os"
 	"time"
+
+	"github.com/kaenova/http-tunnels/internal/protocol"
 )
 
 // ReconnectConfig holds reconnect settings
@@ -26,6 +33,56 @@ func DefaultReconnectConfig() ReconnectConfig {
 		MaxRetries:     0, // unlimited
 		Jitter:         true,
 	}
+}
+
+func reconnectConfig(server *protocol.ReconnectConfig) ReconnectConfig {
+	cfg := DefaultReconnectConfig()
+	if server == nil {
+		return cfg
+	}
+	cfg.Enabled = server.GetEnabled()
+	cfg.MaxRetries = int(server.GetMaxRetries())
+	cfg.Jitter = server.GetJitter()
+	if delay := server.GetInitialDelayMs(); delay > 0 {
+		cfg.InitialDelayMs = int(delay)
+	}
+	if delay := server.GetMaxDelayMs(); delay > 0 {
+		cfg.MaxDelayMs = int(delay)
+	}
+	if multiplier := server.GetMultiplier(); multiplier >= 1 {
+		cfg.Multiplier = multiplier
+	}
+	return cfg
+}
+
+func (c *tunnelClient) reconnect(ctx context.Context, registration *createTunnelResponse, cfg ReconnectConfig, disconnectErr error) (*protocol.Connection, ReconnectConfig, error) {
+	fmt.Fprintln(os.Stderr, "[http-tunnels] websocket disconnected")
+	log.Printf("Tunnel websocket disconnected: %v", disconnectErr)
+	lastErr := disconnectErr
+	for attempt := 0; cfg.ShouldRetry(attempt); attempt++ {
+		delay := cfg.CalculateDelay(attempt)
+		log.Printf("Reconnecting tunnel %s in %s (attempt %d)", registration.Domain, delay, attempt+1)
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, cfg, ctx.Err()
+		case <-timer.C:
+		}
+		ws, nextCfg, err := c.connectAndRegister(ctx, registration)
+		if err == nil {
+			return ws, nextCfg, nil
+		}
+		if errors.Is(err, errRegistrationRejected) {
+			return nil, cfg, err
+		}
+		log.Printf("Tunnel reconnect failed: %v", err)
+		lastErr = err
+	}
+	if !cfg.Enabled {
+		return nil, cfg, disconnectErr
+	}
+	return nil, cfg, fmt.Errorf("reconnect attempts exhausted: %w", lastErr)
 }
 
 // CalculateDelay computes the reconnect delay for a given attempt

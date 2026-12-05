@@ -18,6 +18,7 @@ The client:
 
 - registers a new tunnel with `POST /new_tunnel`
 - connects to the server websocket at `/tunnel`
+- reconnects to the same domain with the original key after an unexpected disconnect, using the server-provided retry policy (or client defaults on older servers)
 - receives streamed request frames from the server
 - forwards them to the local destination server
 - streams response frames back to the server
@@ -28,6 +29,7 @@ The client:
 - Do **not** restore a fixed `http.Client.Timeout` for forwarded destination requests. That breaks SSE and long-lived streams.
 - Request and response bodies are forwarded as websocket **frames**, not as one fully buffered JSON payload.
 - Keep the root CLI entrypoint thin. Put logic in `internal/client`.
+- Scope the scheduler, heartbeat, and backend requests to a single websocket connection. Cancel them on disconnect; never carry queued frames or in-flight requests onto a replacement connection.
 
 ---
 
