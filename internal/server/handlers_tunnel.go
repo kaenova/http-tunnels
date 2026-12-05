@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +14,8 @@ import (
 	"github.com/gorilla/websocket"
 	"github.com/kaenova/http-tunnels/internal/protocol"
 )
+
+var errTunnelConnectionClosed = errors.New("tunnel connection closed")
 
 var tunnelUpgrader = websocket.Upgrader{
 	EnableCompression: true,
@@ -71,8 +74,8 @@ func (a *App) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	record, err := a.store.FindTunnelForConnection(r.Context(), domain, hashValue(domainKey))
-	if err != nil {
+	keyHash := hashValue(domainKey)
+	if _, err := a.store.FindTunnelForConnection(r.Context(), domain, keyHash); err != nil {
 		http.Error(w, "invalid domain key", http.StatusForbidden)
 		return
 	}
@@ -98,19 +101,18 @@ func (a *App) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	session := NewTunnelSession(record.ID, protocol.NormalizeHost(domain), ws, a.config.MaxConcurrentRequests)
-	prev := a.sessions.Set(protocol.NormalizeHost(domain), session)
-	if prev != nil {
-		_ = prev.Close()
+	session, err := a.activateTunnelSession(r, domain, keyHash, frame.GetClientVersion(), ws)
+	if err != nil {
+		log.Printf("Tunnel websocket activation failed: domain=%s remote=%s err=%v", domain, r.RemoteAddr, err)
+		_ = ws.Close()
+		return
 	}
-
-	clientVersion := frame.GetClientVersion()
-	_ = a.store.MarkTunnelActive(r.Context(), session.TunnelID, r.RemoteAddr, r.UserAgent(), clientVersion)
+	defer a.disconnectTunnelSession(session)
 
 	if err := ws.Send(&protocol.Frame{
 		Type:     protocol.FrameType_REGISTERED,
 		TunnelId: session.TunnelID,
-		Domain:   domain,
+		Domain:   session.Domain,
 		Config: &protocol.TunnelConfig{
 			MaxConcurrent:    int32(a.config.MaxConcurrentRequests),
 			RequestTimeoutMs: int32(a.config.DefaultRequestTimeout),
@@ -125,7 +127,6 @@ func (a *App) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 			},
 		},
 	}); err != nil {
-		_ = session.Close()
 		return
 	}
 	log.Printf("Tunnel websocket connected: domain=%s tunnel_id=%s remote=%s", domain, session.TunnelID, r.RemoteAddr)
@@ -136,84 +137,88 @@ func (a *App) handleTunnelWS(w http.ResponseWriter, r *http.Request) {
 		frame, err := ws.ReadFrame()
 		if err != nil {
 			log.Printf("Tunnel websocket disconnected: domain=%s tunnel_id=%s remote=%s err=%v", domain, session.TunnelID, r.RemoteAddr, err)
-			break
+			return
 		}
 		session.MarkActivity()
 		switch frame.GetType() {
 		case protocol.FrameType_PING:
 			_ = session.Enqueue(&protocol.Frame{Type: protocol.FrameType_PONG})
+			continue
 		case protocol.FrameType_PONG:
 			session.AckPong()
+			continue
+		}
+
+		req, ok := a.pending.Get(frame.GetRequestId())
+		if !ok || req.Session != session {
+			continue
+		}
+		switch frame.GetType() {
 		case protocol.FrameType_RESPONSE_START:
-			if req, ok := a.pending.Get(frame.GetRequestId()); ok && req != nil {
-				req.MarkResponseStarted()
-				select {
-				case req.ResponseCh <- &PendingResponse{Status: int(frame.GetStatus()), Headers: convertHeaders(frame.GetResponseHeaders())}:
-				default:
-				}
+			req.MarkResponseStarted()
+			select {
+			case req.ResponseCh <- &PendingResponse{Status: int(frame.GetStatus()), Headers: convertHeaders(frame.GetResponseHeaders())}:
+			default:
 			}
 		case protocol.FrameType_RESPONSE_BODY:
-			if req, ok := a.pending.Get(frame.GetRequestId()); ok && req != nil {
-				chunk := frame.GetChunk()
-				if len(chunk) == 0 {
-					continue
+			if chunk := frame.GetChunk(); len(chunk) > 0 {
+				select {
+				case req.bodyCh <- chunk:
+				case <-req.done:
+				case <-session.Done():
 				}
-				copied := make([]byte, len(chunk))
-				copy(copied, chunk)
-				req.bodyCh <- copied
 			}
 		case protocol.FrameType_RESPONSE_END:
-			if req, ok := a.pending.Get(frame.GetRequestId()); ok && req != nil {
-				req.CloseBody()
-				a.pending.Remove(frame.GetRequestId())
-			}
+			req.CloseBody()
+			a.pending.Remove(req.ID)
 		case protocol.FrameType_RESPONSE_ERROR:
-			if req, ok := a.pending.Get(frame.GetRequestId()); ok && req != nil {
-				req.Fail(&requestError{status: int(frame.GetStatus()), msg: frame.GetError()})
-				a.pending.Remove(frame.GetRequestId())
-			}
+			req.Fail(&requestError{status: int(frame.GetStatus()), msg: frame.GetError()})
+			a.pending.Remove(req.ID)
 		case protocol.FrameType_WEBSOCKET_TEXT,
 			protocol.FrameType_WEBSOCKET_BINARY,
 			protocol.FrameType_WEBSOCKET_CLOSE,
 			protocol.FrameType_WEBSOCKET_PING,
 			protocol.FrameType_WEBSOCKET_PONG:
-			if bridge, ok := a.wsBridges.Get(frame.GetRequestId()); ok {
-				bridge.ForwardTunnelToUser(frame)
-				continue
+			if req.wsCh != nil {
+				select {
+				case req.wsCh <- frame:
+				case <-req.done:
+				case <-session.Done():
+				}
 			}
-			a.bufferWebSocketFrame(frame)
 		}
 	}
+}
 
-	a.sessions.Delete(protocol.NormalizeHost(domain))
-	a.pending.FailByTunnel(session.TunnelID, errors.New("tunnel connection closed"))
+func (a *App) activateTunnelSession(r *http.Request, domain, keyHash, clientVersion string, ws *protocol.Connection) (*TunnelSession, error) {
+	a.tunnelStateMu.Lock()
+	defer a.tunnelStateMu.Unlock()
+	// Authorization may have been revoked while waiting for the REGISTER frame.
+	record, err := a.store.FindTunnelForConnection(r.Context(), domain, keyHash)
+	if err != nil {
+		return nil, err
+	}
+	session := NewTunnelSession(record.ID, protocol.NormalizeHost(record.Domain), ws, a.config.MaxConcurrentRequests)
+	if err := a.store.MarkTunnelActive(r.Context(), session.TunnelID, r.RemoteAddr, r.UserAgent(), clientVersion); err != nil {
+		return nil, err
+	}
+	a.sessions.Add(session)
+	return session, nil
+}
+
+func (a *App) disconnectTunnelSession(session *TunnelSession) {
 	_ = session.Close()
-	_ = a.store.MarkTunnelDisconnected(r.Context(), session.TunnelID)
-	log.Printf("Tunnel session cleaned up: domain=%s tunnel_id=%s remote=%s", domain, session.TunnelID, r.RemoteAddr)
-}
-
-
-func (a *App) bufferWebSocketFrame(frame *protocol.Frame) {
-	if a == nil || frame == nil || frame.GetRequestId() == "" {
-		return
-	}
-	a.wsBufferMu.Lock()
-	a.wsFrameBuffer[frame.GetRequestId()] = append(a.wsFrameBuffer[frame.GetRequestId()], frame)
-	a.wsBufferMu.Unlock()
-}
-
-func (a *App) flushBufferedWebSocketFrames(requestID string, bridge *WSBridge) {
-	if a == nil || bridge == nil || requestID == "" {
-		return
-	}
-	a.wsBufferMu.Lock()
-	frames := a.wsFrameBuffer[requestID]
-	delete(a.wsFrameBuffer, requestID)
-	a.wsBufferMu.Unlock()
-	for _, frame := range frames {
-		bridge.ForwardTunnelToUser(frame)
+	a.pending.FailBySession(session, errTunnelConnectionClosed)
+	a.tunnelStateMu.Lock()
+	defer a.tunnelStateMu.Unlock()
+	a.sessions.Remove(session)
+	if !a.sessions.HasLiveSession(session.Domain) {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		a.logError("marking tunnel disconnected", a.store.MarkTunnelDisconnected(ctx, session.TunnelID))
 	}
 }
+
 func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 	host := normalizeRequestHost(r.Host)
 	// Strip port if present for tunnel lookup
@@ -221,25 +226,16 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 		host = h
 	}
 
-	session, ok := a.sessions.Get(host)
-	if !ok {
-		for domain, sess := range a.sessions.GetAll() {
-			if strings.HasSuffix(host, "."+domain) || host == domain {
-				session = sess
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			http.Error(w, "Tunnel not found", http.StatusNotFound)
-			return
-		}
+	session, found := a.sessions.Reserve(host)
+	if !found {
+		http.Error(w, "Tunnel not found", http.StatusNotFound)
+		return
 	}
-
-	if !session.CanAcceptRequest() {
+	if session == nil {
 		http.Error(w, "Too many concurrent requests", http.StatusServiceUnavailable)
 		return
 	}
+	defer session.Release()
 
 	startedAt := time.Now().UTC()
 	requestID := protocol.GenerateID(16)
@@ -271,10 +267,10 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 		logEntry.CompletedAt = &completedAt
 		logEntry.DurationMs = completedAt.Sub(startedAt).Milliseconds()
 		logEntry.StatusCode = statusCode
-		logEntry.RequestPreview = requestCapture.Preview()
+		logEntry.RequestPreview, logEntry.RequestBytes = requestCapture.snapshot()
 		logEntry.ResponseHeaders = responseHeaders
 		if responseCapture != nil {
-			logEntry.ResponsePreview = responseCapture.Preview()
+			logEntry.ResponsePreview, logEntry.ResponseBytes = responseCapture.snapshot()
 			logEntry.ResponseContentType = contentTypeFromHeaders(responseHeaders)
 		}
 		if responseErr != nil {
@@ -285,29 +281,32 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	if strings.ToLower(r.Header.Get("Upgrade")) == "websocket" {
-		// Allow websocket upgrade to flow through normal tunnel proxy.
-		// The backend (client) decides whether to accept or reject.
-	}
-
-	session.IncrementActive()
-	defer session.DecrementActive()
-
 	req := &PendingRequest{
 		ID:         requestID,
 		TunnelID:   session.TunnelID,
 		Method:     r.Method,
-		Path:       requestPath,
-		Headers:    forwardHeaders,
-		ContentLen: r.ContentLength,
+		Session:    session,
 		ResponseCh: make(chan *PendingResponse, 1),
 		ErrorCh:    make(chan error, 1),
 		bodyCh:     make(chan []byte, protocol.DefaultPerRequestFrameQueue),
-		CreatedAt:  time.Now(),
-		LogEntry:   logEntry,
+		done:       make(chan struct{}),
+	}
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		req.wsCh = make(chan *protocol.Frame, protocol.DefaultPerRequestFrameQueue)
 	}
 	a.pending.Add(req)
-	defer a.pending.Remove(requestID)
+	defer func() {
+		close(req.done)
+		a.pending.Remove(requestID)
+	}()
+	// Close signals Done before failing pending requests. Check after adding
+	// this request so it can't slip past disconnect cleanup.
+	if session.isClosed() {
+		responseErr = errTunnelConnectionClosed
+		statusCode = http.StatusBadGateway
+		http.Error(w, responseErr.Error(), statusCode)
+		return
+	}
 
 	requestFrameHeaders := make(map[string]*protocol.StringList, len(forwardHeaders))
 	for key, values := range forwardHeaders {
@@ -327,7 +326,7 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	go a.streamRequestBody(r, session, req, requestCapture, logEntry)
+	go a.streamRequestBody(r, session, req, requestCapture)
 
 	select {
 	case resp := <-req.ResponseCh:
@@ -353,20 +352,23 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			// Remove from pending store; we no longer expect HTTP response frames
-			a.pending.Remove(requestID)
-
 			bridge := NewWSBridge(requestID, session, userConn)
-			a.wsBridges.Set(requestID, bridge)
-			a.flushBufferedWebSocketFrames(requestID, bridge)
-			defer a.wsBridges.Delete(requestID)
-
-			// Read from user WS and forward to tunnel
+			defer bridge.Close()
 			go bridge.forwardUserToTunnel()
-
-			// Block until bridge is closed from tunnel side or user disconnects
-			<-bridge.Done()
-			return
+			for {
+				select {
+				case frame := <-req.wsCh:
+					bridge.ForwardTunnelToUser(frame)
+				case <-bridge.Done():
+					return
+				case err := <-req.ErrorCh:
+					responseErr = err
+					return
+				case <-session.Done():
+					responseErr = errTunnelConnectionClosed
+					return
+				}
+			}
 		}
 
 		responseCapture = NewBodyCapture(contentTypeFromHeaders(resp.Headers))
@@ -385,9 +387,11 @@ func (a *App) handleTunnelHTTP(w http.ResponseWriter, r *http.Request) {
 				if !ok {
 					return
 				}
-				logEntry.ResponseBytes += int64(len(chunk))
 				responseCapture.Observe(chunk)
-				_, _ = w.Write(chunk)
+				if _, err := w.Write(chunk); err != nil {
+					responseErr = err
+					return
+				}
 				if flushStreaming {
 					flusher.Flush()
 				}
@@ -423,7 +427,7 @@ type requestError struct {
 
 func (e *requestError) Error() string { return e.msg }
 
-func (a *App) streamRequestBody(r *http.Request, session *TunnelSession, req *PendingRequest, requestCapture *BodyCapture, logEntry *RequestResponseLog) {
+func (a *App) streamRequestBody(r *http.Request, session *TunnelSession, req *PendingRequest, requestCapture *BodyCapture) {
 	defer func() {
 		_ = session.Enqueue(&protocol.Frame{Type: protocol.FrameType_REQUEST_END, RequestId: req.ID})
 	}()
@@ -438,7 +442,6 @@ func (a *App) streamRequestBody(r *http.Request, session *TunnelSession, req *Pe
 		if n > 0 {
 			chunk := make([]byte, n)
 			copy(chunk, buf[:n])
-			logEntry.RequestBytes += int64(n)
 			requestCapture.Observe(chunk)
 			if enqueueErr := session.Enqueue(&protocol.Frame{
 				Type:      protocol.FrameType_REQUEST_BODY,

@@ -13,7 +13,6 @@ func TestPendingStoreAddGet(t *testing.T) {
 		ID:       "req_001",
 		TunnelID: "tun_001",
 		Method:   "GET",
-		Path:     "/api/test",
 	}
 	ps.Add(req)
 
@@ -137,7 +136,7 @@ func TestPendingStoreConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			ps.Add(&PendingRequest{ID: string(rune('A' + id%26)) + string(rune('0' + id/26))})
+			ps.Add(&PendingRequest{ID: string(rune('A'+id%26)) + string(rune('0'+id/26))})
 		}(i)
 	}
 

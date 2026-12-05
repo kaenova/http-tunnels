@@ -13,7 +13,7 @@ If you want to support the hosted public tunnel service, consider donating via [
 
 ## Features
 
-- Create tunnels with a custom or random subdomain.
+- Create tunnels with a custom or random subdomain. Connections on the same subdomain share traffic via round-robin load balancing.
 - Stream requests and responses through a single websocket tunnel without buffering the full body first.
 - Support **SSE / event-stream** workloads.
 - Support **binary streaming** for file downloads and other non-text payloads.
@@ -98,6 +98,19 @@ Request a custom subdomain:
 ```bash
 http-tunnels -host https://tunnel.example.com -subdomain myapp http://localhost:3000
 ```
+
+### Load balance a subdomain
+
+Start multiple clients with the same server and `-subdomain`. For example, run these in separate terminals:
+
+```bash
+http-tunnels -host https://tunnel.example.com -subdomain myapp http://localhost:3000
+http-tunnels -host https://tunnel.example.com -subdomain myapp http://localhost:3001
+```
+
+The server rotates new requests across connected clients, skipping any that have reached their concurrent request limit. A request, SSE stream, or WebSocket stays on its original connection; if that connection drops, in-flight traffic is not retried, but new requests go to the remaining clients.
+
+Subdomain registration is open. Anyone who can register on the server can join a pool by requesting its subdomain, so use this setup only among trusted tunnel clients.
 
 ### Self-update the client
 

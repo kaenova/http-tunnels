@@ -1,70 +1,93 @@
 package server
 
 import (
+	"sync"
+	"sync/atomic"
 	"testing"
 )
 
-func TestTunnelSessionStoreSetGetDelete(t *testing.T) {
+func TestTunnelSessionStoreRoundRobin(t *testing.T) {
 	store := NewTunnelSessionStore()
+	first := NewTunnelSession("shared", "app.localhost", nil, 0)
+	second := NewTunnelSession("shared", "app.localhost", nil, 0)
+	store.Add(first)
+	store.Add(second)
 
-	sess := &TunnelSession{
-		TunnelID: "tun_001",
-		Domain:   "test.localhost",
+	for _, want := range []*TunnelSession{first, second, first, second} {
+		got, found := store.Reserve("app.localhost")
+		if !found || got != want {
+			t.Fatalf("round robin selected %p (found=%v), want %p", got, found, want)
+		}
+		got.Release()
+	}
+	if got := store.Count(); got != 2 {
+		t.Fatalf("connection count = %d, want 2", got)
+	}
+	if ids := store.ActiveTunnelIDs(); len(ids) != 1 || ids[0] != "shared" {
+		t.Fatalf("active IDs = %v, want [shared]", ids)
 	}
 
-	// Set
-	prev := store.Set("test.localhost", sess)
-	if prev != nil {
-		t.Error("first Set should return nil")
+	store.Remove(first)
+	got, found := store.Reserve("app.localhost")
+	if !found || got != second {
+		t.Fatal("removing one connection must leave the other routable")
 	}
-
-	// Get
-	got, ok := store.Get("test.localhost")
-	if !ok {
-		t.Fatal("session not found")
-	}
-	if got.TunnelID != "tun_001" {
-		t.Errorf("TunnelID mismatch: got %q", got.TunnelID)
-	}
-
-	// Replace
-	newSess := &TunnelSession{TunnelID: "tun_002", Domain: "test.localhost"}
-	prev = store.Set("test.localhost", newSess)
-	if prev == nil || prev.TunnelID != "tun_001" {
-		t.Error("Set should return previous session")
-	}
-
-	// Delete
-	store.Delete("test.localhost")
-	_, ok = store.Get("test.localhost")
-	if ok {
-		t.Error("session should be deleted")
+	got.Release()
+	store.Remove(second)
+	if _, found := store.Reserve("app.localhost"); found {
+		t.Fatal("domain still found after removing the last connection")
 	}
 }
 
-func TestTunnelSessionStoreCount(t *testing.T) {
+func TestTunnelSessionStoreSkipsUnavailableConnections(t *testing.T) {
 	store := NewTunnelSessionStore()
-
-	if store.Count() != 0 {
-		t.Errorf("initial count: got %d, want 0", store.Count())
+	closed := NewTunnelSession("app", "app.localhost", nil, 1)
+	close(closed.done) // A closed connection awaiting removal.
+	first := NewTunnelSession("app", "app.localhost", nil, 1)
+	second := NewTunnelSession("app", "app.localhost", nil, 2)
+	parent := NewTunnelSession("parent", "localhost", nil, 0)
+	for _, session := range []*TunnelSession{closed, first, second, parent} {
+		store.Add(session)
 	}
 
-	store.Set("a.localhost", &TunnelSession{TunnelID: "a"})
-	store.Set("b.localhost", &TunnelSession{TunnelID: "b"})
-
-	if store.Count() != 2 {
-		t.Errorf("count: got %d, want 2", store.Count())
+	for _, want := range []*TunnelSession{first, second, second} {
+		got, found := store.Reserve("extra.app.localhost")
+		if !found || got != want {
+			t.Fatalf("selected %p (found=%v), want %p", got, found, want)
+		}
+	}
+	if got, found := store.Reserve("app.localhost"); got != nil || !found {
+		t.Fatal("full pool must not fall back to a different domain")
+	}
+	if got := store.ActiveRequestCount(); got != 3 {
+		t.Fatalf("active requests = %d, want 3", got)
+	}
+	if removed := store.RemoveTunnel("app"); len(removed) != 3 {
+		t.Fatalf("detached %d connections, want 3", len(removed))
+	}
+	if got, _ := store.Reserve("extra.app.localhost"); got != parent {
+		t.Fatal("parent should serve after the nearest pool is removed")
 	}
 }
 
-func TestTunnelSessionStoreGetAll(t *testing.T) {
+func TestTunnelSessionStoreConcurrentReservations(t *testing.T) {
 	store := NewTunnelSessionStore()
-
-	store.Set("a.localhost", &TunnelSession{TunnelID: "a"})
-	store.Set("b.localhost", &TunnelSession{TunnelID: "b"})
-
-	all := store.GetAll()
-	if len(all) != 2 {
-		t.Errorf("GetAll count: got %d, want 2", len(all))
+	for range 2 {
+		store.Add(NewTunnelSession("shared", "app.localhost", nil, 3))
+	}
+	var accepted atomic.Int32
+	var wg sync.WaitGroup
+	for range 40 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if session, _ := store.Reserve("app.localhost"); session != nil {
+				accepted.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := accepted.Load(); got != 6 {
+		t.Fatalf("accepted %d requests, want 6", got)
 	}
 }

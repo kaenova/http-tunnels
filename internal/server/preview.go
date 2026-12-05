@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/kaenova/http-tunnels/internal/protocol"
 )
@@ -11,6 +12,7 @@ import (
 const previewLimit = 8 * 1024
 
 type BodyCapture struct {
+	mu          sync.Mutex
 	contentType string
 	totalBytes  int64
 	buffer      bytes.Buffer
@@ -25,6 +27,8 @@ func NewBodyCapture(contentType string) *BodyCapture {
 }
 
 func (c *BodyCapture) Observe(chunk []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.totalBytes += int64(len(chunk))
 	if !c.canPreview || len(chunk) == 0 {
 		return
@@ -39,11 +43,10 @@ func (c *BodyCapture) Observe(chunk []byte) {
 	_, _ = c.buffer.Write(chunk)
 }
 
-func (c *BodyCapture) Preview() string {
-	if !c.canPreview {
-		return ""
-	}
-	return c.buffer.String()
+func (c *BodyCapture) snapshot() (preview string, totalBytes int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buffer.String(), c.totalBytes
 }
 
 func contentTypeFromHeaders(headers map[string][]string) string {
